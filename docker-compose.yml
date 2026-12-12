@@ -142,6 +142,8 @@ services:
     volumes:
       - ./notebooks:/home/jovyan/work
       - ./outputs:/home/jovyan/outputs
+      - ./data:/home/jovyan/data          # mount folder data
+      - ./scripts:/home/jovyan/scripts    # mount folder scripts
     depends_on:
       postgres: { condition: service_healthy }
       kafka: { condition: service_healthy }
