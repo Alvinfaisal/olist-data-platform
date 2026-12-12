@@ -1,12 +1,12 @@
-import hashlib, os, csv, json
-import boto3
+import hashlib, os, csv, json, boto3, time
 from pathlib import Path
 from botocore.exceptions import ClientError
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 # setting path
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data" / "raw"
+OUTPUT_DIR = BASE_DIR / "outputs"
 BUCKET_NAME = "bronze"
 
 s3_client = boto3.client(
@@ -17,397 +17,241 @@ s3_client = boto3.client(
 )
 
 
-def checksum_file(file_path: Path, chunk_size: int = 8192) -> str:
-    """
-    Menghitung checksum SHA256 dari sebuah file
+def find_csv_files(data_dir: Path) -> list[Path]:
+    csv_files = []
+    for csv in data_dir.glob("*.csv"):
+        csv_files.append(csv)
 
-    Args:
-        file_path: Path ke file yang akan diperiksa
-        chunk_size: Ukuran file yang dibaca bertahap default 8192 bytes
+    return csv_files
 
-    Returns:
-        checksum SHA256 dalam format hexadecimal
-    """
-    # buat obejct untuk hash
+
+def calculate_checksum(file_path: Path) -> str:
     sha256 = hashlib.sha256()
 
-    # chunk atau streaming
-    with open(file_path, "rb") as f:
-        chunk = f.read(chunk_size)
+    with open(file_path, "rb") as file:
+        chunk = file.read(1024 * 1024)
 
         while chunk:
             sha256.update(chunk)
-            chunk = f.read(chunk_size)
+            chunk = file.read(1024 * 1024)
 
-        checksum = sha256.hexdigest()
-    return checksum
-
-
-def get_file_size(file_path: Path) -> int:
-    """
-    Menghitung ukuran file dalam bytes
-
-    Args:
-        file_path: Path file yang akan diperiksa
-
-    Returns:
-        ukuran file
-    """
-    size = file_path.stat().st_size
-    return size
+    return sha256.hexdigest()
 
 
-def get_row_count(file_path: Path) -> int:
-    """
-    Menghitung jumlah baris data dalam file csv
-    header tidak dihitung sebagai baris data
-
-    Args:
-        file_path: Path file yang akan diperiksa
-
-    Return:
-        jumlah baris atau record
-    """
-    with open(file_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
+def count_rows(file_path: Path) -> int:
+    with open(file_path, "r", encoding="utf-8") as file:
+        reader = csv.reader(file)
+        next(reader, None)
         row_count = sum(1 for row in reader)
-
     return row_count
 
 
-def get_metadata(file_path: Path) -> dict:
-    """
-    Membuat metadata dengan menggabungkan hasil dari fungsi checksum, file size dan row count
+def get_ingest_timestamp() -> str:
+    WIB = timezone(timedelta(hours=7))
+    return datetime.now(WIB).isoformat()
 
-    Args:
-        file_path: Path lokasi file csv
 
-    Returns:
-        dictionary berisikan metadata atau info tentang sebuah file csv
-    """
-    # pastikan path yang dimasukkan sudah menjadi object PATH
-    file_path = Path(file_path)
+def get_manifest_key(table_name: str) -> str:
+    object_key = f"metadata/{table_name}.json"
+    return object_key
 
-    file_name = file_path.name
-    file_size = get_file_size(file_path)
-    checksum = checksum_file(file_path)
-    row_count = get_row_count(file_path)
 
-    metadata = {
-        "file_name": file_name,
-        "file_size": file_size,
-        "checksum": checksum,
-        "row_count": row_count,
-    }
+def get_data_object_key(table_name: str, version: int) -> str:
+    object_key = f"data/{table_name}/version_{version:03d}.csv"
+    return object_key
 
-    return metadata
 
+def upload_to_minio(s3, bucket_name: str, file_path: Path, object_key: str) -> None:
 
-def get_all_metadata(DATA_DIR: Path) -> list[dict]:
-    """
-    mengumpulkan semua metadata dari setiap file csv
+    s3.upload_file(Bucket=bucket_name, Filename=str(file_path), Key=object_key)
 
-    Args:
-        DATA_DIR: Path folder yang berisikan seluruh file csv
+    print(f"Berhasil upload: {object_key}")
 
-    Returns:
-        Sebuah list of dictionaries dari masing masing file csv atau table
-    """
-    # variabel untung menampung hasil
-    all_metadata = []
 
-    # cari semua file berakhiran .csv
-    csv_files = list(DATA_DIR.glob("*.csv"))
+def save_manifest_to_minio(
+    s3, bucket_name: str, object_key: str, manifest: dict
+) -> None:
 
-    # lakukan perulangan untuk mengakses file pathnya
-    for file in csv_files:
-        # aplikasikan fungsi metadata ke setiap file path
-        metadata = get_metadata(file)
+    manifest_bytes = json.dumps(manifest, indent=4, ensure_ascii=False).encode("utf-8")
 
-        # tambahkan ke lists
-        all_metadata.append(metadata)
-
-    return all_metadata
-
-
-def build_manifest(all_metadata: list[dict]) -> dict[str, dict]:
-    """
-    Membuat struktur manifest dari metadata setiap file
-
-    Nama file digunakan sebagai key, dan metadata file disimpan sebagai value
-
-    Args:
-        all_metadata: List metadata file yang berisi file_name, file_size, checksum dan row_count
-
-    Returns:
-        Dictionary manifest
-    """
-    manifest = {}
-
-    for metadata in all_metadata:
-        manifest[metadata["file_name"]] = {
-            "file_size": metadata["file_size"],
-            "checksum": metadata["checksum"],
-            "row_count": metadata["row_count"],
-        }
-    return manifest
-
-
-def check_file_status(previous_manifest, current_metadata):
-    if not previous_manifest:
-        return "new"
-    elif previous_manifest["checksum"] == current_metadata["checksum"]:
-        return "unchanged"
-    else:
-        return "modified"
-
-
-def compare_manifest(
-    previous_manifest: dict[str, dict], current_metadata: list[dict]
-) -> dict:
-    """
-    Membandingkan hasil checksum dari current metadata dengan previous manifest
-
-    Args:
-        previous_manifest: hasil dari load manifest sebelumnya
-        current_metadata: perihtungan metadata terbaru dari file saat ini
-
-    Returns:
-        Dictionary berisikan laporan yang menunjukkan status dari setiap file (new, unchanged, modified)
-
-    """
-    #  simpan hasil report
-    status_report = {}
-
-    for current in current_metadata:
-        file_name = current["file_name"]
-
-        previous = previous_manifest.get(file_name)
-
-        # tentukan status -> pakai fungsi check_file_status yang sudah dibuat
-        status = check_file_status(previous, current)
-
-        status_report[file_name] = status
-
-    return status_report
-
-
-def get_files_to_upload(status_report: dict) -> list:
-    """
-    Menentukan file mana yang boleh diupload berdasarkan hasil status report
-
-    Args:
-        status_report: dictionary berisikan pasangan file_name dan status
-
-    Returns:
-        list berisikan nama file yang akan diupload
-    """
-    files_to_upload = []
-
-    for file_name, status in status_report.items():
-        # jika status nya bukan "unchanged" maka boleh upload
-        if status != "unchanged":
-            files_to_upload.append(file_name)
-
-    return files_to_upload
-
-
-def get_upload_paths(files_to_upload: list, DATA_DIR: Path) -> list:
-    """
-    Mendapatkan path lokasi file yang akan diupload
-
-    Args:
-        file_to_upload: list daftar file yang akan diupload
-        DATA_DIR: lokasi folder yang berisikan semua file raw csv
-
-    Returns:
-         list daftar lokasi Path file csv yang akan diupload
-    """
-    upload_paths = []
-
-    for file_name in files_to_upload:
-        # lokasi setiap file
-        file_path = DATA_DIR / file_name
-
-        upload_paths.append(file_path)
-
-    return upload_paths
-
-
-def prepare_upload_files(upload_paths: list) -> list[dict]:
-    """
-    Membuat dictionary dengan struktur yang sesuai dengan yang diminta saat akan upload ke MinIO
-
-    yaitu file_path dan object_name
-
-    Args:
-        upload_paths: kumpulan lokasi file Path dari file yang akan di upload
-
-    Returns:
-        list dictionary yang berisi file_path dan object_name
-
-    """
-    upload_files = []
-
-    for file_path in upload_paths:
-        file_name = file_path.name
-
-        upload_files.append(
-            {"file_path": file_path, "object_name": f"data/{file_name}"}
-        )
-
-    return upload_files
-
-
-def upload_to_minio(s3, bucket_name: str, file_path: Path, object_name: str) -> None:
-    """
-    Melakukan upload ke MinIo
-
-    Args:
-        s3: s3 client
-        bucket_name: nama bucket tujuan
-        file_path: lokasi Path file yang akan di upload
-        object_name: key object dipakai didalam minio
-
-    Returns:
-        None
-    """
-    s3.upload_file(Filename=str(file_path), Bucket=bucket_name, Key=object_name)
-
-    print(f"Berhasil upload {object_name}")
-
-
-def upload_new_or_modified_files(s3, bucket_name, status_report, DATA_DIR):
-    # 1. file mana yang akan di upload
-    file_to_upload = get_files_to_upload(status_report)
-
-    # 2. Dapatkan path lengkapnya dari setiap file untuk upload
-    upload_paths = get_upload_paths(file_to_upload, DATA_DIR)
-
-    # 3. Buat dictionary untuk menampung 2 informasi penting yaitu file_path dan object_name
-    upload_files = prepare_upload_files(upload_paths)
-
-    # 4. setelah semua informasi sudah lengkap tinggal upload ke minio
-    for file in upload_files:
-        upload_to_minio(s3, bucket_name, file["file_path"], file["object_name"])
-
-    return upload_files
-
-
-def upload_manifest(s3, bucket_name: str, manifest: dict) -> None:
-    """
-    Melakukan upload manifest ke dalam minio
-
-    Args:
-        s3: s3 client
-        bucket_name: nama bucket tujuan
-        manifest:
-
-    Returns:
-        None
-    """
-    # 1. ubah jadi json string -> manifest yang dimasukkan masih berupa python dictionary
-    manifest_json = json.dumps(manifest, indent=4)
-
-    # 2. upload
     s3.put_object(
         Bucket=bucket_name,
-        Key="metadata/manifest.json",
-        Body=manifest_json,
+        Key=object_key,
+        Body=manifest_bytes,
         ContentType="application/json",
     )
 
-    print("Manifest berhasil di upload")
+    print(f"Manifest berhasil disimpan: {object_key}")
 
 
-def load_manifest_from_minio(s3, bucket_name: str) -> dict:
-    """
-    Membaca file manifest json dari dalam MinIo
-    Jika manifest belum tersedia, mengembalikan dictionary kosong.
-
-    file manifest yang didalam mino berformat json dan harus dilakukan decode agar kembali ke dictionary python
-
-    Args:
-        s3: s3 client
-        bucket_name: nama bucket
-
-    Returns:
-        dictionary manifest
-    """
+def load_manifest_from_minio(s3, bucket_name: str, object_key: str) -> dict | None:
     try:
-        # 1. Ambil manifest dari MinIO
-        response = s3.get_object(Bucket=bucket_name, Key="metadata/manifest.json")
+        response = s3.get_object(Bucket=bucket_name, Key=object_key)
 
-        # display(response["Body"].read().decode("utf-8"))
-        # 2. Baca Body
         manifest_bytes = response["Body"].read()
-
-        # 3. Decode bytes menjadi string
         manifest_string = manifest_bytes.decode("utf-8")
 
-        # 4. Ubah JSON menjadi dictionary
         manifest = json.loads(manifest_string)
 
-        # 5. Return dictionary
         return manifest
 
     except ClientError as e:
         error_code = e.response["Error"]["Code"]
-        # tangkap error key tidak ditemukan
+
         if error_code in ["NoSuchKey", "404", "NotFound"]:
-            print("Manifest belum tersedia. First ingestion")
-            return {}
+            print(f"Manifest tidak ditemukan {object_key}")
+            return None
+        else:
+            raise
 
-        # jika ditemukan error lain tetap akan dilempar error dan tidak di abaikan
-        raise
+
+def process_file(s3, bucket_name: str, file_path: Path) -> dict:
+    table_name = file_path.stem
+
+    # 1. Ambil manifest
+    manifest_key = get_manifest_key(table_name)
+    manifest = load_manifest_from_minio(s3, bucket_name, manifest_key)
+
+    # 2. Hitung checksum lokal
+    checksum = calculate_checksum(file_path)
+
+    # 3. Tentukan versi dan status
+    if manifest is None:
+        version = 1
+        status = "uploaded"
+
+    else:
+        latest_version = manifest["latest_version"]
+        latest_record = manifest["versions"][-1]
+
+        if checksum == latest_record["checksum"]:
+            return {
+                "source_name": file_path.name,
+                "status": "unchanged",
+                "row_count": latest_record["row_count"],
+                "file_size": latest_record["file_size"],
+                "ingest_timestamp": latest_record["ingest_timestamp"],
+            }
+
+        version = latest_version + 1
+        status = "new_version"
+
+    # 4. Hitung metadata
+    file_size = file_path.stat().st_size
+    row_count = count_rows(file_path)
+
+    # 5. Tentukan object key CSV
+    data_key = get_data_object_key(table_name, version)
+
+    # 6. Upload CSV
+    upload_to_minio(s3, bucket_name, file_path, data_key)
+
+    # 7. Buat timestamp setelah upload berhasil
+    ingest_timestamp = get_ingest_timestamp()
+
+    # 8. Buat catatan versi
+    version_record = {
+        "version": version,
+        "checksum": checksum,
+        "file_size": file_size,
+        "row_count": row_count,
+        "object_key": data_key,
+        "ingest_timestamp": ingest_timestamp,
+    }
+
+    # 9. Buat atau perbarui manifest
+    if manifest is None:
+        manifest = {
+            "source_name": file_path.name,
+            "latest_version": version,
+            "latest_object_key": data_key,
+            "versions": [version_record],
+        }
+    else:
+        manifest["latest_version"] = version
+        manifest["latest_object_key"] = data_key
+        manifest["versions"].append(version_record)
+
+    # 10. Simpan manifest
+    save_manifest_to_minio(s3, bucket_name, manifest_key, manifest)
+
+    # 11. Kembalikan hasil pemrosesan
+    return {
+        "source_name": file_path.name,
+        "status": status,
+        "row_count": row_count,
+        "file_size": file_size,
+        "ingest_timestamp": ingest_timestamp,
+    }
 
 
-def run_ingestion(s3, bucket_name: str, data_dir: Path) -> None:
-    """
-    Melakukan upload file raw csv ke dalam Minio layer bronze
+def generate_bronze_report(results: list[dict]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    Args:
-        s3: s3 client MinIo
-        bucket_name: nama bucket
-        data_dir: Lokasi Path folder file csv
-    """
+    report_path = OUTPUT_DIR / "bronze_report.md"
 
-    # 1. Ambil metadata terbaru dari seluruh CSV
-    current_metadata = get_all_metadata(data_dir)
+    lines = [
+        "# Bronze Ingestion Report",
+        "",
+        "| Source | Status | Rows | File Size (bytes) | Ingest Timestamp |",
+        "|---|---|---:|---:|---|",
+    ]
 
-    # 2. Ambil manifest sebelumnya dari MinIO
-    previous_manifest = load_manifest_from_minio(s3, bucket_name)
+    for result in results:
+        lines.append(
+            f"| {result['source_name']} "
+            f"| {result['status']} "
+            f"| {result['row_count']} "
+            f"| {result['file_size']} "
+            f"| {result['ingest_timestamp']} |"
+        )
 
-    # 3. Bandingkan manifest sebelumnya dengan metadata terbaru
-    status_report = compare_manifest(previous_manifest, current_metadata)
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # 4. Upload file baru atau yang berubah
-    uploaded_files = upload_new_or_modified_files(
-        s3, bucket_name, status_report, data_dir
-    )
+    print(f"Bronze report berhasil dibuat: {report_path}")
 
-    # 5. Buat manifest terbaru
-    current_manifest = build_manifest(current_metadata)
 
-    # 6. Upload manifest terbaru ke MinIO
-    upload_manifest(s3, bucket_name, current_manifest)
+import time
 
-    # 7. Tampilkan ringkasan proses
-    total_files = len(current_metadata)
-    total_uploaded = len(uploaded_files)
-    total_unchanged = sum(
-        1 for status in status_report.values() if status == "unchanged"
-    )
 
-    print("\n===== INGESTION SUMMARY =====")
-    print(f"Total file       : {total_files}")
-    print(f"Berhasil upload  : {total_uploaded}")
-    print(f"Tidak berubah    : {total_unchanged}")
-    print("Ingestion selesai.")
+def run_ingestion():
+    start_time = time.perf_counter()
+
+    csv_files = find_csv_files(DATA_DIR)
+    results = []
+
+    for file_path in csv_files:
+        result = process_file(
+            s3=s3_client, bucket_name=BUCKET_NAME, file_path=file_path
+        )
+
+        results.append(result)
+
+        print(
+            f"{result['source_name']} | "
+            f"{result['status']} | "
+            f"{result['row_count']} rows"
+        )
+
+    report_path = OUTPUT_DIR / "bronze_report.md"
+
+    if not report_path.exists() or any(
+        result["status"] != "unchanged" for result in results
+    ):
+        generate_bronze_report(results)
+    else:
+        print("Tidak ada perubahan data. Bronze report tidak diperbarui.")
+
+    duration = time.perf_counter() - start_time
+
+    print(f"\nTotal files: {len(results)}")
+    print(f"Total ingestion time: {duration:.2f} seconds")
+
+    return results
 
 
 def main():
-    run_ingestion(s3_client, BUCKET_NAME, DATA_DIR)
+    run_ingestion()
 
 
 if __name__ == "__main__":
