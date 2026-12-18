@@ -137,6 +137,7 @@ services:
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      PYTHONPATH: /home/jovyan
     ports:
       - "${JUPYTER_PORT:-8888}:8888"
     volumes:
@@ -144,6 +145,8 @@ services:
       - ./outputs:/home/jovyan/outputs
       - ./data:/home/jovyan/data          # mount folder data
       - ./scripts:/home/jovyan/scripts    # mount folder scripts
+      - ./src:/home/jovyan/src
+      - ./tests:/home/jovyan/tests
     depends_on:
       postgres: { condition: service_healthy }
       kafka: { condition: service_healthy }

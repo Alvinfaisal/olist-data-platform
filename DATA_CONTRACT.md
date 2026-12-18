@@ -21,7 +21,7 @@ Baris diharapkan: 99.441. Natural key: `customer_unique_id`. Primary key: `custo
 
 | Kolom | Tipe target | Null? | Catatan |
 |---|---|---|---|
-| order_id | text | tidak | Primary alami, unik (dibuktikan: nunique=99.441 dari 99.441 baris) |
+| order_id | text | tidak | Primary key, unik (dibuktikan: nunique=99.441 dari 99.441 baris) |
 | customer_id | text | tidak | FK ke tabel customers (menunjuk ke transaksi spesifik) |
 | order_status | text | tidak | nilai: delivered, shipped, canceled, invoiced, processing, approved, unavailable, created |
 | order_purchase_timestamp | timestamp | tidak | Waktu pelanggan melakukan pemesanan |
